@@ -1,4 +1,4 @@
-import os, json, shutil, urllib.request, zipfile
+import os, json, shutil, urllib.request, zipfile, subprocess
 from pathlib import Path
 from PIL import Image
 
@@ -23,13 +23,7 @@ def get_registry_data(mcversion,registry):
     registry_response = urllib.request.urlopen(f"https://raw.githubusercontent.com/misode/mcmeta/{mcversion}-registries/{registry}/data.json")
     return(json.load(registry_response))
 
-def unpack_client(mcversion,directory,extract_paths):
-    if not Path(directory).is_dir():
-        print("--Setting up temporary directory")
-        shutil.rmtree(directory, ignore_errors=True)
-        Path(directory).mkdir(parents=True, exist_ok=True)
-
-    print("--Grabbing version manifest")
+def get_version_info(mcversion):
     version_manifest = json.load(urllib.request.urlopen("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"))
 
     version = next((item for item in version_manifest["versions"] if item["id"] == mcversion), None)
@@ -38,27 +32,52 @@ def unpack_client(mcversion,directory,extract_paths):
         print(f"--{mcversion} does not exist in version manifest!")
         return(None)
 
-    if Path(f"{directory}/{mcversion}.jar").is_file():
-        print(f"--Found {mcversion}.jar")
-    else:
-        print(f"--Downloading {mcversion}.jar")
-        version_info = json.load(urllib.request.urlopen(version["url"]))
-        version_server = version_info["downloads"]["client"]["url"]
-        urllib.request.urlretrieve(version_server,f"{directory}/{mcversion}.jar")
-        json_to_file(version_info,directory,mcversion)
+    return(json.load(urllib.request.urlopen(version["url"])))
 
-    print(f"--Unpacking from {mcversion}.jar")
-    with zipfile.ZipFile(f"{directory}/{mcversion}.jar","r") as jar:
+def get_client(mcversion,directory):
+    if not Path(f"{directory}/{mcversion}/client.jar").is_file():
+        version_info = get_version_info(mcversion)
+        version_client = version_info["downloads"]["client"]["url"]
+        Path(f"{directory}/{mcversion}").mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(version_client,f"{directory}/{mcversion}/client.jar")
+
+def get_server(mcversion,directory):
+    if not Path(f"{directory}/{mcversion}/server.jar").is_file():
+        version_info = get_version_info(mcversion)
+        version_server = version_info["downloads"]["server"]["url"]
+        Path(f"{directory}/{mcversion}").mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(version_server,f"{directory}/{mcversion}/server.jar")
+
+def unpack_client(mcversion,directory,extract_paths=""):
+    get_client(mcversion,directory)
+
+    with zipfile.ZipFile(f"{directory}/{mcversion}/client.jar","r") as jar:
         files_to_extract = [item for item in jar.namelist() if item.startswith(extract_paths) and not extract_paths == ""]
         jar.extractall(path=directory,members=files_to_extract)
 
-def import_config_settings(module):
-    if not Path("blpack_config.json").is_file(): return None
+def datagen_reports(mcversion,directory):
+    if Path(f"{directory}/generated").is_dir(): return
+    
+    get_server(mcversion,directory)
+
+    subprocess.run(["java","-DbundlerMainClass=net.minecraft.data.Main","-jar",f"{mcversion}/server.jar","--reports"],cwd=directory)
+
+def datagen_libraries(mcversion,directory):
+    if Path(f"{directory}/libraries").is_dir(): return
+    
+    get_server(mcversion,directory)
+
+    subprocess.run(["java","-DbundlerMainClass=net.minecraft.data.Main","-jar",f"{mcversion}/server.jar","--help"],cwd=directory)
+
+def import_config_settings(module="all"):
+    if not Path("blpack_config.json").is_file(): return {}
 
     with open("blpack_config.json") as config_json:
         config = json.load(config_json)
 
-    if not module in config: return None
+    if module == "all": return config
+
+    if not module in config: return {}
     
     return config[module]
 
@@ -73,17 +92,30 @@ def import_config_version():
     return get_version(config["version"])
 
 def import_config_modules():
-    config_modules = []
-    if not Path("blpack_config.json").is_file(): return config_modules
+    if not Path("blpack_config.json").is_file(): return []
 
     with open("blpack_config.json") as config_json:
         config = json.load(config_json)
 
+    config_modules = []
     for module in config:
         if module[:5] == "data/" or module[:7] == "assets/":
             config_modules.append(module)
-            
+
+    if len(config_modules) == 0: return []
+    
     return config_modules
+
+def read_json(path):
+    if not Path(path).suffix == ".json":
+        path += ".json"
+    with open(path,"r") as json_file:
+        return json.load(json_file)
+
+def add_path(path):
+    if not Path(path).is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+        Path(path).mkdir(parents=True, exist_ok=True)
 
 def remove_paths(path_list):
     if isinstance(path_list,str):
@@ -91,9 +123,16 @@ def remove_paths(path_list):
 
     for path in path_list:
         if Path(path).exists():
+            path_parent = Path(path).parent
+
             if Path(path).is_dir(): shutil.rmtree(path,ignore_errors=True)
             elif Path(path).is_file(): os.remove(path)
             print(f"--Removed {path}")
+
+            if not any(subpath.is_file() for subpath in path_parent.rglob("*")):
+                shutil.rmtree(path_parent,ignore_errors=True)
+                print(f"--Removed {path_parent}")
+
 
 def string_to_file(string,path,file_name):
     Path(path).mkdir(parents=True, exist_ok=True)
@@ -154,6 +193,27 @@ def tag_append(path,tag,append_value):
 
         with open(file_path, "w") as new_tag_json:
             json.dump(new_tag,new_tag_json,indent=4)
+
+def export_registry(config,data,storage_name,type=None,tag_name=None):
+    if not storage_name in config: return
+    
+    if "storage" in config[storage_name]:
+        string_to_file(f"data modify storage blpack:registry all.{storage_name} set value {data}","data/blpack/function/registry",f"{storage_name}.mcfunction")
+        tag_append("data/blpack/tags/function","load",f"blpack:registry/{storage_name}")
+
+    if "tag" in config[storage_name] and not type == None:
+        if tag_name == None: tag_name = storage_name
+        json_to_file({"values":data},f"data/blpack/tags/{type}",tag_name)
+
+def no_namespace(string):
+    if string.startswith("minecraft:"): return string[10:]
+    else: return (string)
+
+def iterate_list(list,function):
+    new_list = []
+    for item in list:
+        new_list.append(function(item))
+    return new_list
 
 def average_color(file_name):
     total_red = 0
